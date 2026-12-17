@@ -1,0 +1,8 @@
+#!/bin/sh
+# Source-tree launcher: builds on demand, then runs the compiled binary.
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ ! -x "$DIR/build/waybar-utils" ]; then
+    make -C "$DIR" >/dev/null
+fi
+exec "$DIR/build/waybar-utils" "$@"
