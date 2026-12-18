@@ -90,6 +90,8 @@ Right-click an existing module (or invoke the command directly):
    - Monthly calendar and tasks due on the selected date
    - Connects to an Obsidian Vault and reads/writes Markdown tasks in Obsidian Tasks format
    - Create (with `📅 YYYY-MM-DD` due date), complete (writes `✅`), inline-edit, delete tasks
+   - Calendar shows a small dot under every date from today up to the due date of an
+     incomplete task (overdue tasks mark the due date and today)
    - Shows all incomplete tasks by default; optional "Only due on selected date" and
      "Show completed tasks" filters
    - Inline Vault path input in the toolbar: type a path and press Enter or click **Use**;
@@ -104,21 +106,26 @@ Runtime dependencies: GTK3 runtime, `wpctl` or `pactl`, `nmcli`, `ps`; recommend
 
 Build dependencies: a C++17 compiler (`g++`), `make`, `pkg-config`, and the GTK3 development
 headers (`gtk+-3.0`), e.g. on Debian/Ubuntu `build-essential pkg-config libgtk-3-dev`.
+`install --deps` / `deps --install` only install the runtime packages listed above; build
+dependencies must be installed separately when compiling from source.
 
 ```sh
 # Build the binary (produces build/waybar-utils)
 make
 
+# Run unit tests
+make test
+
 # Install to the user directory (does not modify waybar/sway config)
 ./install.sh
 
-# Install and invoke the system package manager for dependencies (apt/pacman/dnf/zypper/apk/xbps)
+# Install runtime dependencies with the system package manager (apt/pacman/dnf/zypper/apk/xbps)
 ./install.sh --deps
 
 # Check environment
 waybar-utils doctor
 
-# Show dependencies and install commands
+# Show runtime dependencies and install commands
 waybar-utils deps
 
 # Uninstall (keep this tool's config with --keep-config)
@@ -129,6 +136,9 @@ waybar-utils uninstall
 
 After installation the command is at `~/.local/bin/waybar-utils` (make sure `~/.local/bin`
 is in your `PATH`). `make install PREFIX=...` is also available.
+
+For diagnostics, run any command with `WAYBAR_UTILS_DEBUG=1` to print layer-shell and
+focus events to stderr.
 
 ## waybar integration
 
@@ -267,7 +277,7 @@ after editing its config with `pkill -x waybar; waybar &`.
 | `waybar-utils calendar` | Calendar and Obsidian Tasks page |
 | `waybar-utils install [--deps]` | Install to the user directory, optionally install dependencies |
 | `waybar-utils uninstall [--keep-config]` | Uninstall |
-| `waybar-utils deps [--install]` | Show or install system dependencies |
+| `waybar-utils deps [--install]` | Show or install runtime system dependencies |
 | `waybar-utils doctor` | Environment check |
 | `waybar-utils config` | Print waybar integration example |
 
@@ -285,6 +295,7 @@ src/
   cpu.cpp         # CPU / resource panel
   calendar.cpp    # Calendar and Obsidian Tasks editor
 bin/waybar-utils  # Source-tree launcher (builds on demand)
-Makefile          # Build and install
+tests/            # Unit tests (make test)
+Makefile          # Build, test, and install
 install.sh / uninstall.sh
 ```

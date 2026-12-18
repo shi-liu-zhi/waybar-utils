@@ -2,12 +2,12 @@
 
 #include <dlfcn.h>
 
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#include <vector>
 
 #include "i18n.hpp"
+#include "util.hpp"
 
 namespace wu::ui {
 
@@ -33,6 +33,7 @@ struct LayerShellApi {
     void (*set_margin)(GtkWindow*, int, int) = nullptr;
     void (*set_keyboard_mode)(GtkWindow*, int) = nullptr;
     void (*set_exclusive_zone)(GtkWindow*, int) = nullptr;
+    void (*set_monitor)(GtkWindow*, GdkMonitor*) = nullptr;
 };
 
 LayerShellApi& layer_shell() {
@@ -59,6 +60,7 @@ LayerShellApi& layer_shell() {
     load(api.set_margin, "gtk_layer_set_margin");
     load(api.set_keyboard_mode, "gtk_layer_set_keyboard_mode");
     load(api.set_exclusive_zone, "gtk_layer_set_exclusive_zone");
+    load(api.set_monitor, "gtk_layer_set_monitor");
     if (!api.is_supported || !api.init_for_window || !api.set_namespace || !api.set_layer ||
         !api.set_anchor || !api.set_margin || !api.set_keyboard_mode || !api.set_exclusive_zone) {
         dlclose(api.handle);
@@ -70,14 +72,14 @@ LayerShellApi& layer_shell() {
 bool enable_layer_shell(GtkWindow* win, int margin_right, int margin_bottom) {
     auto& api = layer_shell();
     if (!api.handle) {
-        if (std::getenv("WAYBAR_UTILS_DEBUG")) std::fprintf(stderr, "[wu-debug] layer-shell: no library\n");
+        debug_log("layer-shell: no library");
         return false;
     }
     if (!api.is_supported()) {
-        if (std::getenv("WAYBAR_UTILS_DEBUG")) std::fprintf(stderr, "[wu-debug] layer-shell: not supported\n");
+        debug_log("layer-shell: not supported");
         return false;
     }
-    if (std::getenv("WAYBAR_UTILS_DEBUG")) std::fprintf(stderr, "[wu-debug] layer-shell: enabled\n");
+    debug_log("layer-shell: enabled");
     api.init_for_window(win);
     api.set_namespace(win, "waybar-utils");
     api.set_layer(win, LAYER_OVERLAY);
@@ -110,12 +112,32 @@ bool enable_backdrop_layer_shell(GtkWindow* win) {
 gboolean on_backdrop_button_press(GtkWidget* backdrop, GdkEventButton* event, gpointer) {
     GtkWidget* popup = GTK_WIDGET(g_object_get_data(G_OBJECT(backdrop), "wu-popup"));
     if (popup && (event->button == 1 || event->button == 3)) {
-        gtk_widget_destroy(popup);
+        if (!g_object_get_data(G_OBJECT(popup), "wu-closing")) {
+            g_object_set_data(G_OBJECT(popup), "wu-closing", GINT_TO_POINTER(1));
+            // Defer destruction so we do not destroy the clicked backdrop widget
+            // while it is still handling its own button-press event.
+            g_idle_add(
+                [](gpointer data) -> gboolean {
+                    GtkWidget* widget = GTK_WIDGET(data);
+                    gtk_widget_destroy(widget);
+                    g_object_unref(widget);
+                    return G_SOURCE_REMOVE;
+                },
+                g_object_ref(popup));
+        }
     }
     return TRUE;
 }
 
-GtkWidget* create_backdrop(GtkWidget* popup) {
+struct BackdropSet {
+    std::vector<GtkWidget*> windows;
+};
+
+void free_backdrop_set(gpointer data) {
+    delete static_cast<BackdropSet*>(data);
+}
+
+GtkWidget* create_backdrop_window(GtkWidget* popup, GdkMonitor* monitor) {
     GtkWidget* backdrop = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_decorated(GTK_WINDOW(backdrop), FALSE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(backdrop), TRUE);
@@ -128,13 +150,42 @@ GtkWidget* create_backdrop(GtkWidget* popup) {
         }
     }
     gtk_widget_set_app_paintable(backdrop, TRUE);
-    enable_backdrop_layer_shell(GTK_WINDOW(backdrop));
+    if (!enable_backdrop_layer_shell(GTK_WINDOW(backdrop))) {
+        gtk_widget_destroy(backdrop);
+        return nullptr;
+    }
+    auto& api = layer_shell();
+    if (monitor && api.handle && api.set_monitor) {
+        api.set_monitor(GTK_WINDOW(backdrop), monitor);
+    }
     add_class(backdrop, "wu-window");
     gtk_widget_add_events(backdrop, GDK_BUTTON_PRESS_MASK);
     g_object_set_data(G_OBJECT(backdrop), "wu-popup", popup);
     g_signal_connect(backdrop, "button-press-event", G_CALLBACK(on_backdrop_button_press), nullptr);
     gtk_widget_show_all(backdrop);
     return backdrop;
+}
+
+void create_backdrops(GtkWidget* popup) {
+    auto* set = new BackdropSet();
+    g_object_set_data_full(G_OBJECT(popup), "wu-backdrops", set, free_backdrop_set);
+    GdkDisplay* display = gdk_display_get_default();
+    auto& api = layer_shell();
+    int monitors = display ? gdk_display_get_n_monitors(display) : 0;
+    if (api.handle && api.set_monitor && monitors > 0) {
+        for (int i = 0; i < monitors; ++i) {
+            GdkMonitor* monitor = gdk_display_get_monitor(display, i);
+            GtkWidget* window = create_backdrop_window(popup, monitor);
+            if (window) {
+                set->windows.push_back(window);
+            }
+        }
+    } else {
+        GtkWidget* window = create_backdrop_window(popup, nullptr);
+        if (window) {
+            set->windows.push_back(window);
+        }
+    }
 }
 
 
@@ -189,14 +240,6 @@ bool input_is_grabbed() {
 // focus-out can be delivered while a window is still being mapped on some
 // compositors (e.g. sway layer-shell), so only close after the window has
 // actually received focus at least once.
-bool debug_enabled() {
-    static int flag = -1;
-    if (flag < 0) {
-        flag = std::getenv("WAYBAR_UTILS_DEBUG") ? 1 : 0;
-    }
-    return flag == 1;
-}
-
 constexpr guint FOCUS_CLOSE_DELAY_MS = 200;
 
 void cancel_pending_close(GtkWidget* widget) {
@@ -216,39 +259,38 @@ gboolean close_if_unfocused(gpointer data) {
     if (has_visible_modal_other_than(widget) || input_is_grabbed()) {
         return G_SOURCE_REMOVE;
     }
-    if (debug_enabled()) {
-        std::fprintf(stderr, "[wu-debug] closing on focus loss\n");
-    }
+    debug_log("closing on focus loss");
     gtk_widget_destroy(widget);
     return G_SOURCE_REMOVE;
 }
 
-gboolean on_destroy_cancel(GtkWidget* widget, GdkEvent*, gpointer) {
+void on_destroy_cancel(GtkWidget* widget, gpointer) {
     cancel_pending_close(widget);
-    GtkWidget* backdrop = GTK_WIDGET(g_object_get_data(G_OBJECT(widget), "wu-backdrop"));
-    if (backdrop) {
-        g_object_set_data(G_OBJECT(widget), "wu-backdrop", nullptr);
-        gtk_widget_destroy(backdrop);
+    auto* set = static_cast<BackdropSet*>(g_object_get_data(G_OBJECT(widget), "wu-backdrops"));
+    if (set) {
+        std::vector<GtkWidget*> windows = set->windows;
+        set->windows.clear();
+        g_object_set_data(G_OBJECT(widget), "wu-backdrops", nullptr);
+        for (GtkWidget* backdrop : windows) {
+            if (backdrop) {
+                gtk_widget_destroy(backdrop);
+            }
+        }
     }
-    return FALSE;
 }
 
 gboolean on_focus_in(GtkWidget* widget, GdkEventFocus*, gpointer) {
-    if (debug_enabled()) {
-        std::fprintf(stderr, "[wu-debug] focus-in\n");
-    }
+    debug_log("focus-in");
     cancel_pending_close(widget);
     g_object_set_data(G_OBJECT(widget), "wu-had-focus", GINT_TO_POINTER(1));
     return FALSE;
 }
 
 gboolean on_focus_out(GtkWidget* widget, GdkEventFocus*, gpointer) {
-    if (debug_enabled()) {
-        std::fprintf(stderr, "[wu-debug] focus-out had_focus=%d modal=%d grab=%d\n",
-                     g_object_get_data(G_OBJECT(widget), "wu-had-focus") ? 1 : 0,
-                     has_visible_modal_other_than(widget) ? 1 : 0,
-                     input_is_grabbed() ? 1 : 0);
-    }
+    debug_log("focus-out had_focus=%d modal=%d grab=%d",
+              g_object_get_data(G_OBJECT(widget), "wu-had-focus") ? 1 : 0,
+              has_visible_modal_other_than(widget) ? 1 : 0,
+              input_is_grabbed() ? 1 : 0);
     if (!g_object_get_data(G_OBJECT(widget), "wu-had-focus")) {
         return FALSE;
     }
@@ -506,6 +548,41 @@ calendar button {
     border: none;
     padding: 3px 6px;
 }
+.wu-cal-weekday {
+    font-size: 11px;
+    color: #9aa4b2;
+}
+button.wu-cal-day {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 2px 0;
+    min-height: 0;
+    min-width: 0;
+    box-shadow: none;
+}
+button.wu-cal-day:hover {
+    background-color: #303844;
+}
+button.wu-cal-day.wu-cal-today {
+    border-color: #4c9aff;
+}
+button.wu-cal-day.wu-cal-selected {
+    background-color: #2f6feb;
+    border-color: #2f6feb;
+    color: #ffffff;
+}
+.wu-cal-dot {
+    font-size: 9px;
+    color: #6cb6ff;
+    min-height: 8px;
+}
+.wu-cal-selected .wu-cal-dot {
+    color: #ffffff;
+}
+.wu-cal-day-blank {
+    font-size: 11px;
+}
 .wu-task-row {
     background-color: #242a33;
     border: 1px solid #323a46;
@@ -596,8 +673,7 @@ GtkWidget* create_window(const std::string& title,
     g_signal_connect(win, "focus-out-event", G_CALLBACK(on_focus_out), nullptr);
     g_signal_connect(win, "destroy", G_CALLBACK(on_destroy_cancel), nullptr);
     if (layered) {
-        GtkWidget* backdrop = create_backdrop(win);
-        g_object_set_data(G_OBJECT(win), "wu-backdrop", backdrop);
+        create_backdrops(win);
     }
     return win;
 }
@@ -697,13 +773,17 @@ void sink_backdrop_for(GtkWidget* window) {
     if (!window) {
         return;
     }
-    GtkWidget* backdrop = GTK_WIDGET(g_object_get_data(G_OBJECT(window), "wu-backdrop"));
-    if (backdrop) {
+    auto* set = static_cast<BackdropSet*>(g_object_get_data(G_OBJECT(window), "wu-backdrops"));
+    if (set) {
         auto& api = layer_shell();
         if (api.handle && api.is_supported()) {
             api.set_keyboard_mode(GTK_WINDOW(window), KEYBOARD_NONE);
         }
-        gtk_widget_hide(backdrop);
+        for (GtkWidget* backdrop : set->windows) {
+            if (backdrop) {
+                gtk_widget_hide(backdrop);
+            }
+        }
     }
 }
 
@@ -711,13 +791,17 @@ void restore_backdrop_for(GtkWidget* window) {
     if (!window) {
         return;
     }
-    GtkWidget* backdrop = GTK_WIDGET(g_object_get_data(G_OBJECT(window), "wu-backdrop"));
-    if (backdrop) {
+    auto* set = static_cast<BackdropSet*>(g_object_get_data(G_OBJECT(window), "wu-backdrops"));
+    if (set) {
         auto& api = layer_shell();
         if (api.handle && api.is_supported()) {
             api.set_keyboard_mode(GTK_WINDOW(window), KEYBOARD_EXCLUSIVE);
         }
-        gtk_widget_show(backdrop);
+        for (GtkWidget* backdrop : set->windows) {
+            if (backdrop) {
+                gtk_widget_show(backdrop);
+            }
+        }
         gtk_window_present(GTK_WINDOW(window));
     }
 }

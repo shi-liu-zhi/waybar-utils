@@ -45,38 +45,33 @@ const std::vector<PackageManager>& package_managers() {
     static const std::vector<PackageManager> managers = {
         {"apt",
          "apt-get",
-         {"build-essential", "pkg-config", "libgtk-3-dev", "wireplumber",
-          "pulseaudio-utils", "network-manager", "libgtk-layer-shell0"},
+         {"libgtk-3-0", "libgtk-layer-shell0", "wireplumber", "pulseaudio-utils",
+          "network-manager"},
          {"apt-get", "install", "-y"},
          {"apt-get", "update"}},
         {"pacman",
          "pacman",
-         {"base-devel", "pkgconf", "gtk3", "wireplumber", "networkmanager",
-          "gtk-layer-shell", "libpulse"},
+         {"gtk3", "gtk-layer-shell", "wireplumber", "networkmanager", "libpulse"},
          {"pacman", "-S", "--needed", "--noconfirm"},
          {}},
         {"dnf",
          "dnf",
-         {"gcc-c++", "pkgconf-pkg-config", "gtk3-devel", "wireplumber",
-          "NetworkManager", "gtk-layer-shell"},
+         {"gtk3", "gtk-layer-shell", "wireplumber", "NetworkManager"},
          {"dnf", "install", "-y"},
          {}},
         {"zypper",
          "zypper",
-         {"gcc-c++", "pkg-config", "gtk3-devel", "wireplumber", "NetworkManager",
-          "gtk-layer-shell"},
+         {"gtk3", "gtk-layer-shell", "wireplumber", "NetworkManager"},
          {"zypper", "--non-interactive", "install"},
          {}},
         {"apk",
          "apk",
-         {"build-base", "pkgconfig", "gtk+3.0-dev", "wireplumber", "networkmanager",
-          "gtk-layer-shell"},
+         {"gtk+3.0", "gtk-layer-shell", "wireplumber", "networkmanager"},
          {"apk", "add"},
          {}},
         {"xbps",
          "xbps-install",
-         {"base-devel", "pkg-config", "gtk+3.0-devel", "wireplumber", "NetworkManager",
-          "gtk-layer-shell"},
+         {"gtk+3.0", "gtk-layer-shell", "wireplumber", "NetworkManager"},
          {"xbps-install", "-y"},
          {}},
     };
@@ -493,11 +488,11 @@ int cmd_gui(const std::string& kind) {
         if (lock_fd >= 0) close(lock_fd);
         return 1;
     }
-    if (std::getenv("WAYBAR_UTILS_DEBUG")) {
+    {
         GdkDisplay* display = gdk_display_get_default();
-        std::fprintf(stderr, "[wu-debug] gdk display: %s (%s)\n",
-                     display ? G_OBJECT_TYPE_NAME(display) : "null",
-                     display ? gdk_display_get_name(display) : "-");
+        wu::debug_log("gdk display: %s (%s)",
+                      display ? G_OBJECT_TYPE_NAME(display) : "null",
+                      display ? gdk_display_get_name(display) : "-");
     }
     int result = 2;
     if (kind == "volume") {

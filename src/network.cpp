@@ -2,10 +2,12 @@
 #include <gtk/gtk.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "i18n.hpp"
@@ -152,8 +154,34 @@ std::set<std::string> saved_wifi_names() {
     return names;
 }
 
+struct NetworkSnapshot {
+    bool nmcli_ok = false;
+    std::vector<NetDevice> devices;
+    bool wifi_enabled = false;
+    std::vector<WifiAp> aps;
+    std::set<std::string> saved_wifi;
+};
+
+NetworkSnapshot load_snapshot() {
+    NetworkSnapshot snap;
+    snap.nmcli_ok = nmcli_ok();
+    if (!snap.nmcli_ok) {
+        return snap;
+    }
+    snap.devices = list_devices();
+    snap.wifi_enabled = wifi_enabled();
+    if (snap.wifi_enabled) {
+        snap.aps = wifi_list();
+    }
+    snap.saved_wifi = saved_wifi_names();
+    return snap;
+}
+
 struct NetworkState {
     bool updating = false;
+    bool destroyed = false;
+    uint64_t reload_seq = 0;
+    std::set<std::string> saved_wifi;
     GtkWidget* win = nullptr;
     GtkWidget* content = nullptr;
 };
@@ -207,6 +235,7 @@ std::optional<std::string> ask_password(GtkWidget* parent,
     if (raw) {
         value = raw;
     }
+    gtk_entry_set_text(GTK_ENTRY(entry), "");
     gtk_widget_destroy(dlg);
     ui::resume_backdrop(parent);
     if (response == GTK_RESPONSE_OK) {
@@ -224,49 +253,125 @@ void free_connect_data(gpointer data, GClosure*) {
     delete static_cast<ConnectData*>(data);
 }
 
+struct ConnectOutcome {
+    NetworkState* st = nullptr;
+    WifiAp ap;
+    bool saved = false;
+    bool retried = false;
+    int code = 0;
+    std::string err;
+};
+
+void start_connect_async(NetworkState* st,
+                         const WifiAp& ap,
+                         bool saved,
+                         bool retried,
+                         std::string password) {
+    std::vector<std::string> args = {"nmcli", "--wait", "20"};
+    std::string input;
+    if (!password.empty()) {
+        // Feed the secret over stdin to nmcli's secret agent instead of argv.
+        args.push_back("--ask");
+        input = password + "\n";
+        secure_wipe(password);
+    }
+    args.push_back("device");
+    args.push_back("wifi");
+    args.push_back("connect");
+    args.push_back(ap.ssid);
+
+    std::thread([st, ap, saved, retried, args = std::move(args), input = std::move(input)]() mutable {
+        auto proc = run(args, 25, input);
+        secure_wipe(input);
+        auto* out = new ConnectOutcome{st, ap, saved, retried, proc.code,
+                                       trim(proc.err.empty() ? proc.out : proc.err)};
+        g_idle_add(
+            [](gpointer data) -> gboolean {
+                auto* o = static_cast<ConnectOutcome*>(data);
+                NetworkState* state = o->st;
+                if (state->destroyed) {
+                    delete o;
+                    return G_SOURCE_REMOVE;
+                }
+                if (o->code != 0) {
+                    if (!o->ap.security.empty() && o->saved && !o->retried) {
+                        auto retry_password = ask_password(
+                            state->win,
+                            o->ap.ssid,
+                            fmt(tr("The saved connection failed. Please enter the password again:\n{}"),
+                                o->err));
+                        if (!retry_password) {
+                            delete o;
+                            return G_SOURCE_REMOVE;
+                        }
+                        std::string pw = *retry_password;
+                        secure_wipe(*retry_password);
+                        WifiAp ap = o->ap;
+                        bool saved = o->saved;
+                        delete o;
+                        start_connect_async(state, ap, saved, true, std::move(pw));
+                        return G_SOURCE_REMOVE;
+                    }
+                    show_error(state, fmt(tr("Connect to {} failed"), o->ap.ssid), o->err);
+                }
+                delete o;
+                reload(state);
+                return G_SOURCE_REMOVE;
+            },
+            out);
+    }).detach();
+}
+
 void on_connect_clicked(GtkButton*, gpointer data) {
     auto* cd = static_cast<ConnectData*>(data);
     NetworkState* st = cd->st;
     const WifiAp& ap = cd->ap;
 
-    std::optional<std::string> password;
-    auto saved = saved_wifi_names();
-    if (!ap.security.empty() && !saved.count(ap.ssid)) {
-        password = ask_password(st->win, ap.ssid, "");
-        if (!password) {
+    bool saved = st->saved_wifi.count(ap.ssid) > 0;
+    std::string password;
+    if (!ap.security.empty() && !saved) {
+        auto value = ask_password(st->win, ap.ssid, "");
+        if (!value) {
             return;
         }
+        password = *value;
+        secure_wipe(*value);
     }
-    std::vector<std::string> args = {
-        "nmcli", "--wait", "20", "device", "wifi", "connect", ap.ssid};
-    if (password && !password->empty()) {
-        args.push_back("password");
-        args.push_back(*password);
-    }
-    auto proc = run(args, 25);
-    if (proc.code != 0) {
-        std::string err = trim(proc.err.empty() ? proc.out : proc.err);
-        if (!ap.security.empty() && saved.count(ap.ssid)) {
-            auto retry_password = ask_password(
-                st->win,
-                ap.ssid,
-                fmt(tr("The saved connection failed. Please enter the password again:\n{}"), err));
-            if (!retry_password) {
-                return;
-            }
-            auto retry_args = args;
-            retry_args.push_back("password");
-            retry_args.push_back(*retry_password);
-            proc = run(retry_args, 25);
-            if (proc.code == 0) {
-                reload(st);
-                return;
-            }
-            err = trim(proc.err.empty() ? proc.out : proc.err);
-        }
-        show_error(st, fmt(tr("Connect to {} failed"), ap.ssid), err);
-    }
-    reload(st);
+    start_connect_async(st, ap, saved, false, std::move(password));
+}
+
+struct ActionOutcome {
+    NetworkState* st = nullptr;
+    std::string error_title;
+    int code = 0;
+    std::string err;
+};
+
+void run_action_async(NetworkState* st,
+                      std::vector<std::string> args,
+                      std::string error_title,
+                      double timeout) {
+    std::thread([st, args = std::move(args), error_title = std::move(error_title), timeout]() {
+        auto proc = run(args, timeout);
+        auto* out = new ActionOutcome{st, error_title, proc.code,
+                                      trim(proc.err.empty() ? proc.out : proc.err)};
+        g_idle_add(
+            [](gpointer data) -> gboolean {
+                auto* o = static_cast<ActionOutcome*>(data);
+                NetworkState* state = o->st;
+                if (!state->destroyed) {
+                    if (o->code != 0) {
+                        show_error(state, o->error_title, o->err);
+                    }
+                    delete o;
+                    reload(state);
+                } else {
+                    delete o;
+                }
+                return G_SOURCE_REMOVE;
+            },
+            out);
+    }).detach();
 }
 
 gboolean on_wifi_switch(GtkSwitch*, gboolean state, gpointer data) {
@@ -274,13 +379,10 @@ gboolean on_wifi_switch(GtkSwitch*, gboolean state, gpointer data) {
     if (st->updating) {
         return FALSE;
     }
-    auto proc = run({"nmcli", "radio", "wifi", state ? "on" : "off"}, 8);
-    if (proc.code != 0) {
-        show_error(st,
-                   tr("Unable to toggle Wi-Fi"),
-                   trim(proc.err.empty() ? proc.out : proc.err));
-    }
-    reload(st);
+    run_action_async(st,
+                     {"nmcli", "radio", "wifi", state ? "on" : "off"},
+                     tr("Unable to toggle Wi-Fi"),
+                     8);
     return TRUE;
 }
 
@@ -298,13 +400,10 @@ void on_eth_toggle(GtkButton*, gpointer data) {
     auto* ed = static_cast<EthData*>(data);
     NetworkState* st = ed->st;
     std::string action = ed->connect ? "connect" : "disconnect";
-    auto proc = run({"nmcli", "device", action, ed->dev.name}, 15);
-    if (proc.code != 0) {
-        show_error(st,
-                   tr("Ethernet operation failed"),
-                   trim(proc.err.empty() ? proc.out : proc.err));
-    }
-    reload(st);
+    run_action_async(st,
+                     {"nmcli", "device", action, ed->dev.name},
+                     tr("Ethernet operation failed"),
+                     15);
 }
 
 void on_open_settings(GtkButton*, gpointer) {
@@ -336,7 +435,7 @@ void build_active_card(NetworkState* st, const std::vector<NetDevice>& devices) 
     gtk_box_pack_start(GTK_BOX(st->content), card, FALSE, FALSE, 0);
 }
 
-void build_wifi_card(NetworkState* st) {
+void build_wifi_card(NetworkState* st, const NetworkSnapshot& snap) {
     GtkWidget* card = ui::card(8);
     GtkWidget* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(
@@ -344,15 +443,14 @@ void build_wifi_card(NetworkState* st) {
         TRUE, TRUE, 0);
     GtkWidget* sw = gtk_switch_new();
     gtk_widget_set_valign(sw, GTK_ALIGN_CENTER);
-    bool enabled = wifi_enabled();
     st->updating = true;
-    gtk_switch_set_active(GTK_SWITCH(sw), enabled);
+    gtk_switch_set_active(GTK_SWITCH(sw), snap.wifi_enabled);
     st->updating = false;
     ui::connect(sw, "state-set", on_wifi_switch, st);
     gtk_box_pack_end(GTK_BOX(head), sw, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(card), head, FALSE, FALSE, 0);
 
-    if (!enabled) {
+    if (!snap.wifi_enabled) {
         gtk_box_pack_start(
             GTK_BOX(card), ui::label(tr("Wi-Fi is disabled"), 0.0f, false, "wu-muted"),
             FALSE, FALSE, 0);
@@ -360,8 +458,7 @@ void build_wifi_card(NetworkState* st) {
         return;
     }
 
-    auto aps = wifi_list();
-    if (aps.empty()) {
+    if (snap.aps.empty()) {
         gtk_box_pack_start(
             GTK_BOX(card), ui::label(tr("No Wi-Fi networks found"), 0.0f, false, "wu-muted"),
             FALSE, FALSE, 0);
@@ -372,9 +469,9 @@ void build_wifi_card(NetworkState* st) {
     GtkWidget* listbox = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(listbox), GTK_SELECTION_NONE);
     ui::add_class(listbox, "wu-device-list");
-    size_t limit = std::min<size_t>(aps.size(), 40);
+    size_t limit = std::min<size_t>(snap.aps.size(), 40);
     for (size_t i = 0; i < limit; ++i) {
-        const WifiAp& ap = aps[i];
+        const WifiAp& ap = snap.aps[i];
         GtkWidget* row = gtk_list_box_row_new();
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
         GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -450,11 +547,8 @@ void build_ethernet_card(NetworkState* st, const std::vector<NetDevice>& devices
     gtk_box_pack_start(GTK_BOX(st->content), card, FALSE, FALSE, 0);
 }
 
-void reload(NetworkState* st) {
-    st->updating = true;
-    ui::clear_box(st->content);
-    st->updating = false;
-    if (!nmcli_ok()) {
+void build_from_snapshot(NetworkState* st, const NetworkSnapshot& snap) {
+    if (!snap.nmcli_ok) {
         GtkWidget* card = ui::card();
         gtk_box_pack_start(
             GTK_BOX(card),
@@ -466,13 +560,54 @@ void reload(NetworkState* st) {
             TRUE,
             0);
         gtk_box_pack_start(GTK_BOX(st->content), card, FALSE, FALSE, 0);
-    } else {
-        auto devices = list_devices();
-        build_active_card(st, devices);
-        build_wifi_card(st);
-        build_ethernet_card(st, devices);
+        return;
     }
+    build_active_card(st, snap.devices);
+    build_wifi_card(st, snap);
+    build_ethernet_card(st, snap.devices);
+}
+
+struct SnapshotDelivery {
+    NetworkState* st = nullptr;
+    uint64_t seq = 0;
+    NetworkSnapshot snap;
+};
+
+void reload(NetworkState* st) {
+    if (st->destroyed) {
+        return;
+    }
+    uint64_t seq = ++st->reload_seq;
+    st->updating = true;
+    ui::clear_box(st->content);
+    GtkWidget* card = ui::card();
+    gtk_box_pack_start(
+        GTK_BOX(card), ui::label(tr("Loading..."), 0.0f, false, "wu-muted"),
+        FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(st->content), card, FALSE, FALSE, 0);
     gtk_widget_show_all(st->win);
+    st->updating = false;
+
+    std::thread([st, seq]() {
+        NetworkSnapshot snap = load_snapshot();
+        auto* delivery = new SnapshotDelivery{st, seq, std::move(snap)};
+        g_idle_add(
+            [](gpointer data) -> gboolean {
+                auto* d = static_cast<SnapshotDelivery*>(data);
+                NetworkState* state = d->st;
+                if (!state->destroyed && d->seq == state->reload_seq) {
+                    state->saved_wifi = d->snap.saved_wifi;
+                    state->updating = true;
+                    ui::clear_box(state->content);
+                    state->updating = false;
+                    build_from_snapshot(state, d->snap);
+                    gtk_widget_show_all(state->win);
+                }
+                delete d;
+                return G_SOURCE_REMOVE;
+            },
+            delivery);
+    }).detach();
 }
 
 }  // namespace
@@ -504,8 +639,14 @@ int run_network() {
     }
     gtk_box_pack_end(GTK_BOX(root), bottom, FALSE, FALSE, 0);
 
+    struct DestroyHelper {
+        static void on_destroy(GtkWidget*, gpointer data) {
+            static_cast<NetworkState*>(data)->destroyed = true;
+            gtk_main_quit();
+        }
+    };
+    g_signal_connect(st.win, "destroy", G_CALLBACK(DestroyHelper::on_destroy), &st);
     reload(&st);
-    g_signal_connect(st.win, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
     gtk_widget_show_all(st.win);
     gtk_main();
     return 0;

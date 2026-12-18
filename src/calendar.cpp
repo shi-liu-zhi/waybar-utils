@@ -85,11 +85,61 @@ std::string format_iso(int year, int month, int day) {
     return buf;
 }
 
-std::string today_iso() {
+struct SimpleDate {
+    int y = 0;
+    int m = 0;
+    int d = 0;
+};
+
+SimpleDate today_date() {
     std::time_t now = std::time(nullptr);
     struct tm tmv {};
     localtime_r(&now, &tmv);
-    return format_iso(tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    return {tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday};
+}
+
+std::string today_iso() {
+    SimpleDate today = today_date();
+    return format_iso(today.y, today.m, today.d);
+}
+
+int days_in_month(int year, int month) {
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) {
+        return 30;
+    }
+    int max_day = days[month - 1];
+    bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    if (month == 2 && leap) {
+        max_day = 29;
+    }
+    return max_day;
+}
+
+// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
+long days_from_civil(int y, unsigned m, unsigned d) {
+    y -= m <= 2 ? 1 : 0;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return static_cast<long>(era) * 146097L + static_cast<long>(doe) - 719468L;
+}
+
+int weekday_monday(int y, int m, int d) {
+    long days = days_from_civil(y, static_cast<unsigned>(m), static_cast<unsigned>(d));
+    long wd = (days + 3) % 7;  // 1970-01-01 was Thursday (Monday = 0).
+    if (wd < 0) {
+        wd += 7;
+    }
+    return static_cast<int>(wd);
+}
+
+bool parse_iso_to_date(const std::string& text, SimpleDate& out) {
+    if (!valid_iso_date(text)) {
+        return false;
+    }
+    return std::sscanf(text.c_str(), "%4d-%2d-%2d", &out.y, &out.m, &out.d) == 3;
 }
 
 std::string collapse_ws(const std::string& text) {
@@ -121,6 +171,40 @@ struct Task {
         return collapse_ws(text);
     }
 };
+
+std::vector<std::pair<long, long>> build_marked_ranges(const std::vector<Task>& tasks,
+                                                       const SimpleDate& today) {
+    std::vector<std::pair<long, long>> ranges;
+    long today_day = days_from_civil(today.y, static_cast<unsigned>(today.m),
+                                     static_cast<unsigned>(today.d));
+    for (const auto& task : tasks) {
+        if (task.checked || task.due.empty()) {
+            continue;
+        }
+        SimpleDate due;
+        if (!parse_iso_to_date(task.due, due)) {
+            continue;
+        }
+        long due_day = days_from_civil(due.y, static_cast<unsigned>(due.m),
+                                       static_cast<unsigned>(due.d));
+        if (due_day >= today_day) {
+            ranges.emplace_back(today_day, due_day);
+        } else {
+            ranges.emplace_back(due_day, due_day);
+            ranges.emplace_back(today_day, today_day);
+        }
+    }
+    return ranges;
+}
+
+bool day_is_marked(const std::vector<std::pair<long, long>>& ranges, long day) {
+    for (const auto& range : ranges) {
+        if (day >= range.first && day <= range.second) {
+            return true;
+        }
+    }
+    return false;
+}
 
 std::optional<Task> parse_task_line(const std::string& content, const fs::path& file, int line_no) {
     std::smatch match;
@@ -445,11 +529,17 @@ struct CalendarState {
     std::string pending_vault;
     guint pending_vault_id = 0;
     bool updating = false;
+    int sel_year = 0;
+    int sel_month = 0;
+    int sel_day = 0;
+    int view_year = 0;
+    int view_month = 0;
 
     GtkWidget* win = nullptr;
     GtkWidget* vault_combo = nullptr;
     GtkWidget* add_hint = nullptr;
-    GtkWidget* calendar = nullptr;
+    GtkWidget* month_label = nullptr;
+    GtkWidget* calendar_grid = nullptr;
     GtkWidget* date_label = nullptr;
     GtkWidget* day_count_label = nullptr;
     GtkWidget* only_date_check = nullptr;
@@ -462,10 +552,7 @@ struct CalendarState {
 };
 
 std::string selected_date(CalendarState* st) {
-    guint year = 0, month = 0, day = 0;
-    gtk_calendar_get_date(GTK_CALENDAR(st->calendar), &year, &month, &day);
-    return format_iso(static_cast<int>(year), static_cast<int>(month) + 1,
-                      static_cast<int>(day));
+    return format_iso(st->sel_year, st->sel_month, st->sel_day);
 }
 
 std::vector<std::string> load_vault_history(const Json& config) {
@@ -690,7 +777,119 @@ GtkWidget* make_task_row(CalendarState* st, const Task& task) {
     return row;
 }
 
+struct DayClickData {
+    CalendarState* st = nullptr;
+    int y = 0;
+    int m = 0;
+    int d = 0;
+};
+
+void free_day_click_data(gpointer data, GClosure*) {
+    delete static_cast<DayClickData*>(data);
+}
+
+void on_day_clicked(GtkButton*, gpointer data) {
+    auto* d = static_cast<DayClickData*>(data);
+    d->st->sel_year = d->y;
+    d->st->sel_month = d->m;
+    d->st->sel_day = d->d;
+    refresh_view(d->st);
+}
+
+void on_prev_month(GtkButton*, gpointer data) {
+    CalendarState* st = static_cast<CalendarState*>(data);
+    if (--st->view_month < 1) {
+        st->view_month = 12;
+        --st->view_year;
+    }
+    st->sel_year = st->view_year;
+    st->sel_month = st->view_month;
+    st->sel_day = std::min(st->sel_day, days_in_month(st->sel_year, st->sel_month));
+    refresh_view(st);
+}
+
+void on_next_month(GtkButton*, gpointer data) {
+    CalendarState* st = static_cast<CalendarState*>(data);
+    if (++st->view_month > 12) {
+        st->view_month = 1;
+        ++st->view_year;
+    }
+    st->sel_year = st->view_year;
+    st->sel_month = st->view_month;
+    st->sel_day = std::min(st->sel_day, days_in_month(st->sel_year, st->sel_month));
+    refresh_view(st);
+}
+
+void update_calendar_grid(CalendarState* st) {
+    if (!st->calendar_grid) {
+        return;
+    }
+    SimpleDate today = today_date();
+    auto ranges = build_marked_ranges(st->tasks, today);
+
+    st->updating = true;
+    ui::clear_box(st->calendar_grid);
+    static const char* weekdays[] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
+    for (int i = 0; i < 7; ++i) {
+        GtkWidget* lbl = ui::label(tr(weekdays[i]), 0.5f, false, "wu-cal-weekday");
+        gtk_widget_set_halign(lbl, GTK_ALIGN_CENTER);
+        gtk_grid_attach(GTK_GRID(st->calendar_grid), lbl, i, 0, 1, 1);
+    }
+    if (st->month_label) {
+        std::string month_text = format_iso(st->view_year, st->view_month, 1).substr(0, 7);
+        gtk_label_set_text(GTK_LABEL(st->month_label), month_text.c_str());
+    }
+    int first_weekday = weekday_monday(st->view_year, st->view_month, 1);
+    int dim = days_in_month(st->view_year, st->view_month);
+    for (int cell = 0; cell < 42; ++cell) {
+        int row = 1 + cell / 7;
+        int col = cell % 7;
+        int day = cell - first_weekday + 1;
+        if (day < 1 || day > dim) {
+            GtkWidget* blank = ui::label(" ", 0.5f, false, "wu-cal-day-blank");
+            gtk_widget_set_hexpand(blank, TRUE);
+            gtk_widget_set_vexpand(blank, TRUE);
+            gtk_grid_attach(GTK_GRID(st->calendar_grid), blank, col, row, 1, 1);
+            continue;
+        }
+        long serial = days_from_civil(st->view_year, static_cast<unsigned>(st->view_month),
+                                      static_cast<unsigned>(day));
+        bool marked = day_is_marked(ranges, serial);
+        bool selected = (st->view_year == st->sel_year && st->view_month == st->sel_month &&
+                         day == st->sel_day);
+        bool is_today = (st->view_year == today.y && st->view_month == today.m &&
+                         day == today.d);
+
+        GtkWidget* btn = gtk_button_new();
+        gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+        ui::add_class(btn, "wu-cal-day");
+        if (selected) {
+            ui::add_class(btn, "wu-cal-selected");
+        }
+        if (is_today) {
+            ui::add_class(btn, "wu-cal-today");
+        }
+        gtk_widget_set_hexpand(btn, TRUE);
+        gtk_widget_set_vexpand(btn, TRUE);
+        GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        GtkWidget* num = ui::label(std::to_string(day), 0.5f, false, nullptr);
+        gtk_widget_set_halign(num, GTK_ALIGN_CENTER);
+        gtk_box_pack_start(GTK_BOX(box), num, FALSE, FALSE, 0);
+        GtkWidget* dot = ui::label(marked ? "●" : " ", 0.5f, false, "wu-cal-dot");
+        gtk_widget_set_halign(dot, GTK_ALIGN_CENTER);
+        gtk_box_pack_start(GTK_BOX(box), dot, FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(btn), box);
+        auto* click_data = new DayClickData{st, st->view_year, st->view_month, day};
+        g_signal_connect_data(btn, "clicked", G_CALLBACK(on_day_clicked), click_data,
+                              free_day_click_data, static_cast<GConnectFlags>(0));
+        gtk_grid_attach(GTK_GRID(st->calendar_grid), btn, col, row, 1, 1);
+    }
+    st->updating = false;
+    gtk_widget_show_all(st->calendar_grid);
+}
+
 void refresh_view(CalendarState* st) {
+    update_calendar_grid(st);
     std::string sel = selected_date(st);
     gtk_label_set_text(GTK_LABEL(st->date_label), sel.c_str());
     size_t all_count = st->tasks.size();
@@ -756,13 +955,6 @@ void refresh_view(CalendarState* st) {
     gtk_widget_show_all(st->listbox);
 }
 
-void on_date_changed(GtkCalendar*, gpointer data) {
-    CalendarState* st = static_cast<CalendarState*>(data);
-    if (st->updating) {
-        return;
-    }
-    refresh_view(st);
-}
 
 void on_filter_changed(GtkToggleButton*, gpointer data) {
     CalendarState* st = static_cast<CalendarState*>(data);
@@ -1069,16 +1261,29 @@ int run_calendar() {
     // Left column: calendar + filters
     GtkWidget* left = ui::card(8);
     gtk_widget_set_size_request(left, 260, -1);
-    st.calendar = gtk_calendar_new();
-    std::time_t now = std::time(nullptr);
-    struct tm tmv {};
-    localtime_r(&now, &tmv);
-    gtk_calendar_select_month(GTK_CALENDAR(st.calendar), static_cast<guint>(tmv.tm_mon),
-                              static_cast<guint>(tmv.tm_year + 1900));
-    gtk_calendar_select_day(GTK_CALENDAR(st.calendar), static_cast<guint>(tmv.tm_mday));
-    g_signal_connect(st.calendar, "day-selected", G_CALLBACK(on_date_changed), &st);
-    g_signal_connect(st.calendar, "month-changed", G_CALLBACK(on_date_changed), &st);
-    gtk_box_pack_start(GTK_BOX(left), st.calendar, FALSE, FALSE, 0);
+    SimpleDate today = today_date();
+    st.sel_year = st.view_year = today.y;
+    st.sel_month = st.view_month = today.m;
+    st.sel_day = today.d;
+    GtkWidget* nav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkWidget* prev_btn = ui::button("◀");
+    ui::add_class(prev_btn, "wu-flat");
+    ui::connect(prev_btn, "clicked", on_prev_month, &st);
+    gtk_box_pack_start(GTK_BOX(nav), prev_btn, FALSE, FALSE, 0);
+    st.month_label = ui::label("", 0.5f, false, "wu-value");
+    gtk_widget_set_hexpand(st.month_label, TRUE);
+    gtk_box_pack_start(GTK_BOX(nav), st.month_label, TRUE, TRUE, 0);
+    GtkWidget* next_btn = ui::button("▶");
+    ui::add_class(next_btn, "wu-flat");
+    ui::connect(next_btn, "clicked", on_next_month, &st);
+    gtk_box_pack_start(GTK_BOX(nav), next_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(left), nav, FALSE, FALSE, 0);
+    st.calendar_grid = gtk_grid_new();
+    gtk_grid_set_column_homogeneous(GTK_GRID(st.calendar_grid), TRUE);
+    gtk_grid_set_row_homogeneous(GTK_GRID(st.calendar_grid), TRUE);
+    gtk_grid_set_column_spacing(GTK_GRID(st.calendar_grid), 2);
+    gtk_grid_set_row_spacing(GTK_GRID(st.calendar_grid), 2);
+    gtk_box_pack_start(GTK_BOX(left), st.calendar_grid, FALSE, FALSE, 0);
     st.date_label = ui::label("", 0.0f, false, "wu-value");
     gtk_box_pack_start(GTK_BOX(left), st.date_label, FALSE, FALSE, 0);
     st.day_count_label = ui::label("", 0.0f, false, "wu-small wu-muted");

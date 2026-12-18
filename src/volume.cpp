@@ -299,12 +299,40 @@ struct VolumeState {
     GtkWidget* output_mute = nullptr;
     std::vector<Device> output_devices;
 
+    guint output_timer = 0;
+    int output_pending = -1;
+    guint input_timer = 0;
+    int input_pending = -1;
+
     GtkWidget* input_combo = nullptr;
     GtkWidget* input_scale = nullptr;
     GtkWidget* input_value = nullptr;
     GtkWidget* input_mute = nullptr;
     std::vector<Device> input_devices;
 };
+
+constexpr guint VOLUME_COMMIT_DELAY_MS = 120;
+
+void cancel_kind_timer(VolumeState* st, bool output) {
+    if (output) {
+        if (st->output_timer) {
+            g_source_remove(st->output_timer);
+            st->output_timer = 0;
+        }
+        st->output_pending = -1;
+    } else {
+        if (st->input_timer) {
+            g_source_remove(st->input_timer);
+            st->input_timer = 0;
+        }
+        st->input_pending = -1;
+    }
+}
+
+void cancel_all_timers(VolumeState* st) {
+    cancel_kind_timer(st, true);
+    cancel_kind_timer(st, false);
+}
 
 struct KindWidgets {
     GtkWidget* combo = nullptr;
@@ -341,6 +369,7 @@ void refresh_kind(VolumeState* st, bool output);
 
 void on_refresh_clicked(GtkButton*, gpointer data) {
     VolumeState* st = static_cast<VolumeState*>(data);
+    cancel_all_timers(st);
     st->updating = true;
     ui::clear_box(st->content);
     st->output_combo = st->output_scale = st->output_value = st->output_mute = nullptr;
@@ -370,6 +399,7 @@ void refresh_kind(VolumeState* st, bool output) {
     if (st->backend == BackendKind::None) {
         return;
     }
+    cancel_kind_timer(st, output);
     auto devices = list_devices(st->backend, output);
     auto w = widgets_for(st, output);
     if (!w.combo || !w.scale || !w.value || !w.mute) {
@@ -437,20 +467,70 @@ void on_input_combo_changed(GtkComboBox* combo, gpointer data) {
     on_combo_changed(static_cast<VolumeState*>(data), combo, false);
 }
 
+gboolean commit_output_volume(gpointer data) {
+    VolumeState* st = static_cast<VolumeState*>(data);
+    st->output_timer = 0;
+    int pct = st->output_pending;
+    st->output_pending = -1;
+    if (pct >= 0 && st->backend != BackendKind::None) {
+        Device* dev = current_device(st, true);
+        if (dev) {
+            set_device_volume(st->backend, dev->id, pct / 100.0);
+            dev->volume = pct / 100.0;
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+gboolean commit_input_volume(gpointer data) {
+    VolumeState* st = static_cast<VolumeState*>(data);
+    st->input_timer = 0;
+    int pct = st->input_pending;
+    st->input_pending = -1;
+    if (pct >= 0 && st->backend != BackendKind::None) {
+        Device* dev = current_device(st, false);
+        if (dev) {
+            set_device_volume(st->backend, dev->id, pct / 100.0);
+            dev->volume = pct / 100.0;
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void schedule_volume_commit(VolumeState* st, bool output, int pct) {
+    if (output) {
+        st->output_pending = pct;
+        if (!st->output_timer) {
+            st->output_timer = g_timeout_add(VOLUME_COMMIT_DELAY_MS, commit_output_volume, st);
+        }
+    } else {
+        st->input_pending = pct;
+        if (!st->input_timer) {
+            st->input_timer = g_timeout_add(VOLUME_COMMIT_DELAY_MS, commit_input_volume, st);
+        }
+    }
+}
+
 void on_scale_changed(VolumeState* st, GtkRange* range, bool output) {
     if (st->updating || st->backend == BackendKind::None) {
         return;
     }
-    double value = gtk_range_get_value(range);
+    double raw = gtk_range_get_value(range);
+    int pct = static_cast<int>(std::lround(raw));
+    pct = std::max(0, std::min(100, pct));
+    if (std::fabs(raw - pct) > 0.001) {
+        st->updating = true;
+        gtk_range_set_value(range, pct);
+        st->updating = false;
+    }
     auto w = widgets_for(st, output);
     if (w.value) {
-        gtk_label_set_text(GTK_LABEL(w.value),
-                           (std::to_string(static_cast<int>(std::lround(value))) + "%").c_str());
+        gtk_label_set_text(GTK_LABEL(w.value), (std::to_string(pct) + "%").c_str());
     }
     Device* dev = current_device(st, output);
     if (dev) {
-        set_device_volume(st->backend, dev->id, value / 100.0);
-        dev->volume = value / 100.0;
+        dev->volume = pct / 100.0;
+        schedule_volume_commit(st, output, pct);
     }
 }
 
@@ -459,6 +539,43 @@ void on_output_scale_changed(GtkRange* range, gpointer data) {
 }
 void on_input_scale_changed(GtkRange* range, gpointer data) {
     on_scale_changed(static_cast<VolumeState*>(data), range, false);
+}
+
+gboolean on_scale_scroll(VolumeState* st, GtkWidget* scale, GdkEventScroll* event, bool output) {
+    double delta = 0.0;
+    if (event->direction == GDK_SCROLL_UP) {
+        delta = 1.0;
+    } else if (event->direction == GDK_SCROLL_DOWN) {
+        delta = -1.0;
+    } else if (event->direction == GDK_SCROLL_SMOOTH) {
+        if (event->delta_y < 0) {
+            delta = 1.0;
+        } else if (event->delta_y > 0) {
+            delta = -1.0;
+        }
+    }
+    if (delta == 0.0) {
+        return FALSE;
+    }
+    int current = static_cast<int>(std::lround(gtk_range_get_value(GTK_RANGE(scale))));
+    int next = std::max(0, std::min(100, current + static_cast<int>(delta)));
+    if (next == current) {
+        return TRUE;
+    }
+    st->updating = true;
+    gtk_range_set_value(GTK_RANGE(scale), next);
+    st->updating = false;
+    // Emit the normal update path for label/device state and debounced commit.
+    on_scale_changed(st, GTK_RANGE(scale), output);
+    return TRUE;
+}
+
+gboolean on_output_scale_scroll(GtkWidget* scale, GdkEventScroll* event, gpointer data) {
+    return on_scale_scroll(static_cast<VolumeState*>(data), scale, event, true);
+}
+
+gboolean on_input_scale_scroll(GtkWidget* scale, GdkEventScroll* event, gpointer data) {
+    return on_scale_scroll(static_cast<VolumeState*>(data), scale, event, false);
 }
 
 void on_mute_clicked(VolumeState* st, bool output) {
@@ -504,11 +621,16 @@ GtkWidget* build_device_card(VolumeState* st, bool output, const std::string& ti
     GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget* scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
     gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
+    gtk_scale_set_digits(GTK_SCALE(scale), 0);
+    gtk_range_set_round_digits(GTK_RANGE(scale), 0);
+    gtk_range_set_increments(GTK_RANGE(scale), 1, 10);
     gtk_widget_set_hexpand(scale, TRUE);
     if (output) {
         ui::connect(scale, "value-changed", on_output_scale_changed, st);
+        ui::connect(scale, "scroll-event", on_output_scale_scroll, st);
     } else {
         ui::connect(scale, "value-changed", on_input_scale_changed, st);
+        ui::connect(scale, "scroll-event", on_input_scale_scroll, st);
     }
     gtk_box_pack_start(GTK_BOX(row), scale, TRUE, TRUE, 0);
     GtkWidget* mute = gtk_button_new_with_label(tr("Mute").c_str());
@@ -587,7 +709,13 @@ int run_volume() {
         refresh_kind(&st, false);
     }
 
-    g_signal_connect(st.win, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
+    struct DestroyHelper {
+        static void on_destroy(GtkWidget*, gpointer data) {
+            cancel_all_timers(static_cast<VolumeState*>(data));
+            gtk_main_quit();
+        }
+    };
+    g_signal_connect(st.win, "destroy", G_CALLBACK(DestroyHelper::on_destroy), &st);
     gtk_widget_show_all(st.win);
     gtk_main();
     return 0;

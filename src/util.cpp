@@ -3,6 +3,8 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -137,7 +139,41 @@ std::optional<std::string> which(const std::string& name) {
     return std::nullopt;
 }
 
-RunResult run(const std::vector<std::string>& cmd, double timeout_seconds) {
+bool debug_enabled() {
+    static int flag = -1;
+    if (flag < 0) {
+        const char* env = std::getenv("WAYBAR_UTILS_DEBUG");
+        flag = (env && *env && std::strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return flag == 1;
+}
+
+void debug_log(const char* fmt, ...) {
+    if (!debug_enabled()) {
+        return;
+    }
+    std::fprintf(stderr, "[wu-debug] ");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', stderr);
+}
+
+void secure_wipe(std::string& value) {
+    if (value.empty()) {
+        return;
+    }
+    volatile char* data = value.data();
+    for (size_t i = 0; i < value.size(); ++i) {
+        data[i] = 0;
+    }
+    value.clear();
+}
+
+RunResult run(const std::vector<std::string>& cmd,
+              double timeout_seconds,
+              const std::string& stdin_data) {
     RunResult result;
     if (cmd.empty()) {
         result.err = "empty command";
@@ -153,10 +189,14 @@ RunResult run(const std::vector<std::string>& cmd, double timeout_seconds) {
 
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    int in_pipe[2] = {-1, -1};
+    bool use_stdin = !stdin_data.empty();
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 ||
+        (use_stdin && pipe(in_pipe) != 0)) {
         result.err = std::strerror(errno);
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
         return result;
     }
 
@@ -165,13 +205,18 @@ RunResult run(const std::vector<std::string>& cmd, double timeout_seconds) {
         result.err = std::strerror(errno);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
+        if (use_stdin) { close(in_pipe[0]); close(in_pipe[1]); }
         return result;
     }
     if (pid == 0) {
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);
+        if (use_stdin) {
+            dup2(in_pipe[0], STDIN_FILENO);
+        }
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
+        if (use_stdin) { close(in_pipe[0]); close(in_pipe[1]); }
         execvp(argv[0], argv.data());
         const char* msg = "failed to execute command\n";
         ssize_t ignored = write(STDERR_FILENO, msg, std::strlen(msg));
@@ -181,6 +226,20 @@ RunResult run(const std::vector<std::string>& cmd, double timeout_seconds) {
 
     close(out_pipe[1]);
     close(err_pipe[1]);
+    if (use_stdin) {
+        close(in_pipe[0]);
+        size_t written = 0;
+        while (written < stdin_data.size()) {
+            ssize_t n = write(in_pipe[1], stdin_data.data() + written,
+                              stdin_data.size() - written);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
+        close(in_pipe[1]);
+    }
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL) | O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL) | O_NONBLOCK);
 

@@ -30,8 +30,14 @@ void save_config(const Json& config);
 // Reads "language" from config and applies it to i18n.
 void apply_config_language();
 
-RunResult run(const std::vector<std::string>& cmd, double timeout_seconds = 5.0);
+RunResult run(const std::vector<std::string>& cmd,
+              double timeout_seconds = 5.0,
+              const std::string& stdin_data = "");
 std::string run_text(const std::vector<std::string>& cmd, double timeout_seconds = 5.0);
+
+bool debug_enabled();
+void debug_log(const char* fmt, ...);
+void secure_wipe(std::string& value);
 
 std::optional<std::string> which(const std::string& name);
 std::vector<std::string> split_terse(const std::string& line);

@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <sys/utsname.h>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -54,8 +55,12 @@ std::map<std::string, std::pair<long long, long long>> read_cpu_times() {
         }
         long long idle = values[3] + (values.size() > 4 ? values[4] : 0);
         long long total = 0;
-        for (long long x : values) {
-            total += x;
+        for (size_t i = 0; i < values.size(); ++i) {
+            // guest/guest_nice are already counted in user/nice.
+            if (i == 8 || i == 9) {
+                continue;
+            }
+            total += values[i];
         }
         result[name] = {total, idle};
     }
@@ -281,7 +286,32 @@ std::string top_processes(int limit = 8) {
     return out;
 }
 
+struct CpuSnapshot {
+    std::map<std::string, std::pair<long long, long long>> times;
+    std::map<std::string, long long> mem;
+    std::vector<std::pair<std::string, double>> temps;
+    std::string load;
+    std::string uptime;
+    std::string procs;
+};
+
+CpuSnapshot collect_cpu_snapshot() {
+    CpuSnapshot snap;
+    snap.times = read_cpu_times();
+    snap.mem = read_meminfo();
+    snap.temps = read_temperatures();
+    snap.load = read_loadavg();
+    snap.uptime = read_uptime();
+    snap.procs = top_processes();
+    return snap;
+}
+
 struct CpuState {
+    bool destroyed = false;
+    bool busy = false;
+    guint first_timer = 0;
+    guint main_timer = 0;
+
     GtkWidget* win = nullptr;
     GtkWidget* cpu_big = nullptr;
     GtkWidget* cpu_bar = nullptr;
@@ -298,11 +328,10 @@ struct CpuState {
     std::map<std::string, std::pair<long long, long long>> prev;
 };
 
-gboolean update_once(gpointer data) {
-    CpuState* st = static_cast<CpuState*>(data);
-    auto cur = read_cpu_times();
+void apply_snapshot(CpuState* st, const CpuSnapshot& snap) {
+    const auto& cur = snap.times;
     if (st->prev.count("cpu") && cur.count("cpu")) {
-        double overall = cpu_percent(st->prev["cpu"], cur["cpu"]);
+        double overall = cpu_percent(st->prev["cpu"], cur.at("cpu"));
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.1f%%", overall);
         gtk_label_set_text(GTK_LABEL(st->cpu_big), buf);
@@ -311,7 +340,7 @@ gboolean update_once(gpointer data) {
     for (const auto& entry : st->core_bars) {
         const std::string& name = entry.first;
         if (st->prev.count(name) && cur.count(name)) {
-            double value = cpu_percent(st->prev[name], cur[name]);
+            double value = cpu_percent(st->prev[name], cur.at(name));
             gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(entry.second.first), value / 100.0);
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%.0f%%", value);
@@ -320,11 +349,16 @@ gboolean update_once(gpointer data) {
     }
     st->prev = cur;
 
-    auto mem = read_meminfo();
-    long long total = mem.count("MemTotal") ? mem["MemTotal"] : 0;
-    long long avail = mem.count("MemAvailable")
-                          ? mem["MemAvailable"]
-                          : (mem.count("MemFree") ? mem["MemFree"] : 0);
+    const auto& mem = snap.mem;
+    auto mem_get = [&](const char* key) -> long long {
+        auto it = mem.find(key);
+        return it == mem.end() ? 0 : it->second;
+    };
+    long long total = mem_get("MemTotal");
+    long long avail = mem_get("MemAvailable");
+    if (avail == 0) {
+        avail = mem_get("MemFree");
+    }
     long long used = std::max(0LL, total - avail);
     if (total > 0) {
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->mem_bar),
@@ -337,8 +371,8 @@ gboolean update_once(gpointer data) {
                 human_bytes(static_cast<double>(avail)))
                 .c_str());
     }
-    long long swap_total = mem.count("SwapTotal") ? mem["SwapTotal"] : 0;
-    long long swap_free = mem.count("SwapFree") ? mem["SwapFree"] : 0;
+    long long swap_total = mem_get("SwapTotal");
+    long long swap_free = mem_get("SwapFree");
     long long swap_used = std::max(0LL, swap_total - swap_free);
     if (swap_total > 0) {
         gtk_progress_bar_set_fraction(
@@ -355,16 +389,13 @@ gboolean update_once(gpointer data) {
         gtk_label_set_text(GTK_LABEL(st->swap_label), tr("Swap disabled").c_str());
     }
 
-    auto temps = read_temperatures();
-    if (!temps.empty()) {
+    if (!snap.temps.empty()) {
         std::string text;
-        for (size_t i = 0; i < temps.size(); ++i) {
+        for (size_t i = 0; i < snap.temps.size(); ++i) {
             if (i > 0) text += "   ";
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "°C");
             char value_buf[32];
-            std::snprintf(value_buf, sizeof(value_buf), "%.0f", temps[i].second);
-            text += temps[i].first + ": " + value_buf + buf;
+            std::snprintf(value_buf, sizeof(value_buf), "%.0f", snap.temps[i].second);
+            text += snap.temps[i].first + ": " + value_buf + "°C";
         }
         gtk_label_set_text(GTK_LABEL(st->temp_label), text.c_str());
     } else {
@@ -372,9 +403,8 @@ gboolean update_once(gpointer data) {
                            tr("No temperature sensor data available").c_str());
     }
 
-    std::string load = read_loadavg();
-    if (!load.empty()) {
-        auto bits = split_ws(load);
+    if (!snap.load.empty()) {
+        auto bits = split_ws(snap.load);
         std::string first3;
         for (size_t i = 0; i < bits.size() && i < 3; ++i) {
             if (i > 0) first3 += "  ";
@@ -389,14 +419,48 @@ gboolean update_once(gpointer data) {
         gtk_label_set_text(GTK_LABEL(st->load_label), text.c_str());
     }
     gtk_label_set_text(GTK_LABEL(st->uptime_label),
-                       fmt(tr("Uptime: {}"), read_uptime()).c_str());
-    gtk_label_set_text(GTK_LABEL(st->proc_label), top_processes().c_str());
-    return FALSE;
+                       fmt(tr("Uptime: {}"), snap.uptime).c_str());
+    gtk_label_set_text(GTK_LABEL(st->proc_label), snap.procs.c_str());
+}
+
+struct CpuDelivery {
+    CpuState* st = nullptr;
+    CpuSnapshot snap;
+};
+
+void spawn_cpu_update(CpuState* st) {
+    if (st->destroyed || st->busy) {
+        return;
+    }
+    st->busy = true;
+    std::thread([st]() {
+        auto* delivery = new CpuDelivery{st, collect_cpu_snapshot()};
+        g_idle_add(
+            [](gpointer data) -> gboolean {
+                auto* d = static_cast<CpuDelivery*>(data);
+                CpuState* state = d->st;
+                state->busy = false;
+                if (!state->destroyed) {
+                    apply_snapshot(state, d->snap);
+                }
+                delete d;
+                return G_SOURCE_REMOVE;
+            },
+            delivery);
+    }).detach();
+}
+
+gboolean first_update(gpointer data) {
+    CpuState* st = static_cast<CpuState*>(data);
+    st->first_timer = 0;
+    spawn_cpu_update(st);
+    return G_SOURCE_REMOVE;
 }
 
 gboolean tick(gpointer data) {
-    update_once(data);
-    return TRUE;
+    CpuState* st = static_cast<CpuState*>(data);
+    spawn_cpu_update(st);
+    return G_SOURCE_CONTINUE;
 }
 
 }  // namespace
@@ -527,10 +591,25 @@ int run_cpu() {
     gtk_box_pack_start(GTK_BOX(proc_card), st.proc_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(content), proc_card, FALSE, FALSE, 0);
 
-    g_signal_connect(st.win, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
+    struct DestroyHelper {
+        static void on_destroy(GtkWidget*, gpointer data) {
+            CpuState* state = static_cast<CpuState*>(data);
+            state->destroyed = true;
+            if (state->first_timer) {
+                g_source_remove(state->first_timer);
+                state->first_timer = 0;
+            }
+            if (state->main_timer) {
+                g_source_remove(state->main_timer);
+                state->main_timer = 0;
+            }
+            gtk_main_quit();
+        }
+    };
+    g_signal_connect(st.win, "destroy", G_CALLBACK(DestroyHelper::on_destroy), &st);
     gtk_widget_show_all(st.win);
-    g_timeout_add(300, update_once, &st);
-    g_timeout_add_seconds(2, tick, &st);
+    st.first_timer = g_timeout_add(300, first_update, &st);
+    st.main_timer = g_timeout_add_seconds(2, tick, &st);
     gtk_main();
     return 0;
 }
